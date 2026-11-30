@@ -113,7 +113,7 @@ export class RankingService {
     const outlook = this.scoring.buildOutlook(forecast.days);
     const now = this.clock.now();
     this.logger.log(
-      `Ranking "${city}"${countryCode ? ` (${countryCode})` : ''} -> ${location.name}, ${location.countryCode ?? '?'} | ` +
+      `Ranking "${city.trim()}"${countryCode ? ` (${countryCode})` : ''} -> ${location.name}, ${location.countryCode ?? '?'} | ` +
         `${describeSource(forecast.meta, now)} | ${now.getTime() - started.getTime()} ms`,
     );
     return {

@@ -35,7 +35,8 @@ datasource db {
 /// spellings and parallel requests and assert exactly one row exists.
 ///
 /// SIZE: every resolved place is kept; there is no cap. A cleanup by age (past days, places nobody
-/// asks about) is a planned improvement, and `lastRequestedAt` is recorded for it. Deleting a place
+/// asks about) is a planned improvement, and `lastRequestedAt` is recorded for it. Nothing reads it yet,
+/// so it is groundwork to reconsider (see `LocationsService.markRequested`). Deleting a place
 /// removes its weather, refresh record and aliases too (ON DELETE CASCADE).
 model Location {
   id              Int      @id @default(autoincrement())

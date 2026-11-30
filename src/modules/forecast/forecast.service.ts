@@ -71,11 +71,17 @@ export class ForecastService {
     @Inject(APP_CONFIG) private readonly config: AppConfig,
   ) {}
 
+  /**
+   * THE MAIN METHOD. Looks in the database first; only if the stored weather is not fresh does it take
+   * a Redis lock (so concurrent requests cause ONE Open-Meteo call), fetch, store and return the new
+   * weather. If Open-Meteo is unreachable it falls back to the old stored days (`outdated`).
+   */
   async getForecast(location: Location): Promise<ForecastResult> {
+    // Step 1: the stored weather, if it is still fresh.
     const fresh = await this.readFresh(location);
     if (fresh) return fresh;
 
-    // One refresh per city at a time, so ten requests cost one Open-Meteo call. A Redis lock (works
+    // Step 2: one refresh per city at a time, so ten requests cost one Open-Meteo call. A Redis lock (works
     // across instances) rather than a promise map (one instance only) or redlock (needs several Redis).
     const lockKey = `lock:location:${location.id}`;
     const token = await this.redis.acquireLock(lockKey, this.config.lockTtlMs);
@@ -87,9 +93,10 @@ export class ForecastService {
     }
 
     try {
-      // Someone may have finished a refresh between our first read and taking the lock.
+      // Step 3: someone may have finished a refresh between our first read and taking the lock.
       const again = await this.readFresh(location);
       if (again) return again;
+      // Steps 4 and 5: fetch from Open-Meteo and store (or fall back to the old data, see `refresh`).
       return await this.refresh(location);
     } finally {
       await this.redis.releaseLock(lockKey, token);
@@ -156,6 +163,10 @@ export class ForecastService {
     const now = this.clock.now();
     if (!state || state.expiresAt.getTime() <= now.getTime()) return null;
     const days = await this.loadDays(location, now);
+    // Fewer than 7 stored days means a gap (e.g. the data is a few days old but not expired): refresh.
+    // Edge case: if Open-Meteo ever returned fewer than 7 days, this would never be "fresh" and every
+    // request would call it again. It always returns the 7 we ask for; if that changes, store how many
+    // days the last refresh returned and compare with that instead.
     if (days.length < FORECAST_DAYS) return null;
     return {
       days,
