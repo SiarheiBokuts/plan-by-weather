@@ -30,6 +30,7 @@ export class LocationsRepository {
   /**
    * Notes that a place was requested at `at`. Nothing reads this yet; it is recorded so that a
    * future cleanup of cities nobody asks about any more has the data it needs.
+   * (To reconsider: see `LocationsService.markRequested`.)
    */
   touch(id: number, at: Date): Promise<Location> {
     return this.prisma.location.update({ where: { id }, data: { lastRequestedAt: at } });

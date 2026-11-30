@@ -9,7 +9,7 @@ import { AliasKey, LocationsRepository } from '../../infrastructure/database/loc
 const MIN_QUERY_LENGTH = 2;
 const MAX_QUERY_LENGTH = 100;
 const CANDIDATES = 5;
-/** lastRequestedAt is refreshed at most this often, so reads do not write on every request */
+/** `lastRequestedAt` is refreshed at most this often (see `markRequested`). */
 const TOUCH_INTERVAL_MS = 60 * 60 * 1000;
 
 export interface NormalizedQuery {
@@ -65,6 +65,13 @@ export class LocationsService {
     const known = await this.repository.findByAlias(query.alias);
     if (known) return this.markRequested(known);
 
+    // TO IMPROVE: a NEW city asked by many clients at the same moment is geocoded once per request
+    // (the database stays correct: saveResolved is an upsert that retries once). Harmless, but it
+    // wastes Open-Meteo calls. The same Redis lock as in ForecastService.getForecast would fix it
+    // (one request geocodes, the others wait and then read the alias). Think first about the lock
+    // key: it must be the alias (name + country), not the location id, because the id is not known
+    // yet; and two different spellings of one city ("munchen" / "Munich") would still take two
+    // locks and geocode twice, which is acceptable.
     const [best] = onlySettlements(await this.client.geocode(query.name, query.countryCode));
     if (!best) throw new LocationNotFoundError(query.name);
     const typed = query.countryCode
@@ -81,7 +88,12 @@ export class LocationsService {
     return onlySettlements(results).slice(0, CANDIDATES);
   }
 
-  /** Writes "requested now" at most once an hour, so reads do not turn into a write each time. */
+  /**
+   * Records when a place was last asked for (at most once an hour, so reads do not become writes).
+   * Useful: with `createdAt` it tells which cities nobody uses any more (cleanup) and which are old
+   * enough to geocode again. Nothing reads it yet; it must be recorded now, as past requests cannot
+   * be recovered later.
+   */
   private async markRequested(location: Location): Promise<Location> {
     const now = this.clock.now();
     if (now.getTime() - location.lastRequestedAt.getTime() < TOUCH_INTERVAL_MS) return location;

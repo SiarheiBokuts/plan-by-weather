@@ -11,7 +11,13 @@ interface RequestLike {
   socket?: { remoteAddress?: string };
 }
 
-/** Identifies an anonymous client by `x-api-key` when sent, otherwise by network address. */
+/**
+ * Identifies an anonymous client by `x-api-key` when sent, otherwise by network address.
+ *
+ * KNOWN WEAKNESS (see the README TODO): the key is not checked, and with a key the IP is not counted.
+ * A new random value on every request gets a new counter each time, so the limit can be bypassed.
+ * Fix: always count by IP, and give a separate allowance only to keys we have issued ourselves.
+ */
 export function clientId(req: RequestLike): string {
   const header = req.headers['x-api-key'];
   const apiKey = Array.isArray(header) ? header[0] : header;

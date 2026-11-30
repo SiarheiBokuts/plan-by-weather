@@ -31,7 +31,7 @@ export class RankingResolver {
     })
     countryCode?: string,
   ): Promise<ActivityRankingType> {
-    return this.ranking.rank(city, countryCode) as Promise<ActivityRankingType>;
+    return this.ranking.rank(city, countryCode);
   }
 
   @Query(() => [LocationType], {

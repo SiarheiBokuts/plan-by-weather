@@ -20,6 +20,7 @@ Postgres** and is refreshed **at most once every 6 hours per city**.
 - [🔄 How it works](#-how-it-works)
 - [📌 Assumptions and limitations](#-assumptions-and-limitations)
 - [🚧 What I cut, and why](#-what-i-cut-and-why)
+- [📝 TODO and known weaknesses](#-todo-and-known-weaknesses)
 - [🔧 Configuration](#-configuration)
 - [📁 Project layout](#-project-layout)
 - [💻 Test UI (extra, not part of the assignment)](#-test-ui-extra-not-part-of-the-assignment)
@@ -290,14 +291,64 @@ request ─► per-client limit (Redis) ─► find the city (Postgres; geocode 
 - **Storage** ([`prisma/schema.prisma`](prisma/schema.prisma)): `Location` (one row per real place, keyed by the geocoder's id, so "Munich" and
   "Munchen" are one row), `LocationAlias` (what users typed, so a repeated name never calls the geocoder), `DailyWeather` (7 normalized days per place),
   `FetchState` (when it may be refreshed again). Scores are computed on read, so changing a rule never leaves old numbers behind.
+- **How a typed name is matched** (`normalizeQuery`): spaces at the ends are cut, several spaces inside become one, the name is lower-cased and the country code upper-cased (empty when none).
+  The pair must then match exactly: `"  MUNICH "` and `munich` are the same alias, but `München`, `Munchen` and `Munich` are three. A new spelling calls the geocoder once and is attached to the same place.
 - **Refresh**: data is reused for 6 hours; ten simultaneous requests for a stale city make one Open-Meteo call (tested).
 - **Redis** holds only **disposable data, always with an expiry**: client counters, the refresh lock, the Open-Meteo pause. Memory-limited with
-  `volatile-lru`; if Redis is down the service keeps working with in-memory fallbacks.
-- **Open-Meteo quota** (details in [`docs/research`](docs/research/open-meteo-findings.md)):
-  - the free tier allows **10,000 calls/day**;
-  - a city costs about 6-10 calls per day at a 6-hour refresh, so the quota holds roughly **800-1,700 cities** refreshed daily;
-  - the cost is per location, so batching cities saves round trips, not quota.
+  `volatile-lru`; if Redis is down the service keeps working with in-memory fallbacks. Limits and sizing are [below](#-redis-limits-and-sizing).
+- **How many requests to Open-Meteo** (details in [`docs/research`](docs/research/open-meteo-findings.md)):
+
+  | Situation | Requests | Which ones |
+  |-----------|----------|------------|
+  | first request for a new city | **3** | geocoding (find the city) + forecast (weather) + marine (waves) |
+  | the same city again, while the forecast is fresh (6 hours) | **0** | everything comes from the database |
+  | refresh of an inland city | **1** | forecast |
+  | refresh of a coastal city | **2** | forecast + marine |
+
+  A new city costs 3 requests even if it is inland: we do not know yet that it has no waves. A timeout or a 5xx answer is retried once, which adds a request.
+- **Open-Meteo quota:** the free tier allows **10,000 units a day**, and a request is not always exactly one unit (header `X-RateLimit-Cost`, measured 2026-11-30):
+  forecast **1.3**, marine **1.0**, geocoding **probably 1** (an assumption: its answers carry no rate-limit headers, so it cannot be measured).
+  - One city refreshed every 6 hours uses about 5 units a day inland and 9 on the coast, so the allowance holds roughly **1,100-1,900 cities**.
+  - The cost is per location, so batching cities saves round trips, not quota.
 - **Layers**: **api** (GraphQL, /health) → **service** (rules, in `modules`) → **repository** (only Prisma) / **client** (only Open-Meteo), both in `infrastructure`; scoring is pure. Rules in [`AGENTS.md`](AGENTS.md).
+
+### 🧠 Redis: limits and sizing
+
+| Key | What it is | Lives for |
+|-----|------------|-----------|
+| `throttle:<client hash>` | request counter of one client | 60 s (the rate-limit window) |
+| `lock:location:<id>` | "somebody is refreshing this city" | until released, at most 30 s (`LOCK_TTL_MS`) |
+| `upstream:blocked_until` | pause after Open-Meteo answered 429 | as long as Open-Meteo asks (default 15 min, at most 24 h) |
+
+**Memory limit:** `--maxmemory 64mb --maxmemory-policy volatile-lru`, no persistence ([`docker-compose.yml`](docker-compose.yml)). It is a ceiling, not reserved memory.
+
+**How far it goes.** Measured with the same image and settings, writing 1.5 million counters shaped like the real ones (about 100 bytes each; an empty Redis uses 1.4 MB):
+
+| `maxmemory` | Counters held at once | New clients needed to fill it |
+|-------------|-----------------------|-------------------------------|
+| **64 MB** (now) | about 620,000 | about 10,000 per second |
+| 128 MB | about 1,360,000 | about 22,000 per second |
+
+Counters live 60 s, so only the clients of the last minute are stored: 1,000 active clients take about 0.1 MB. Real traffic is nowhere near the limit.
+
+**When it is full,** writes still succeed; Redis drops the least recently used keys (approximate LRU). What that costs:
+
+- a dropped **counter**: that client starts a new window, so the limit is weaker for a while;
+- a dropped **lock**: the same city may be fetched twice (the data stays correct);
+- a dropped **pause**: calls resume early and may get another 429.
+
+Filling it takes a flood: `x-api-key` is chosen by the client, so every random value creates a new counter. The protection against that is a per-IP limit at a proxy, not a bigger Redis.
+
+**Possible change:** raise to **128 MB** (one number in `docker-compose.yml`). It is cheap and doubles the margin, but is not needed at this load.
+
+**Restart or outage:**
+
+- No persistence: a Redis restart forgets counters, locks and the pause. Weather and cities are in Postgres and are not affected.
+- While Redis is down, each instance uses its own memory: limits and locks are per instance, and `/health` says `degraded`.
+  That memory has **no size limit**, and an expired entry is removed only when its key is read again, so a long outage with many clients makes it grow.
+
+**Lock timing, worst case.** One Open-Meteo call can take about 16 s (8 s timeout, one retry), and forecast plus waves about 32 s.
+In that rare case waiting requests give up after 10 s (`LOCK_WAIT_MS`: old data or an error), and the lock (30 s) can expire before the refresh ends.
 
 ## 📌 Assumptions and limitations
 
@@ -309,7 +360,7 @@ The full list, as question → assumption → what changes otherwise, is in [`do
 - **A name that exists in several places** ("Paris" is in France and in Texas). The geocoder's top match is used and the response says which place it is (`location`).
   To get another one, pass a `countryCode` (e.g. `US`), or look first with `searchLocations`.
 - **Scores are rules of thumb.** The thresholds are my own simple, explainable choices, not calibrated against real data and not a meteorological model.
-- **No login.** A client is its `x-api-key` header if sent, otherwise its IP address; each may send **60 requests per minute**.
+- **No login.** A client is its `x-api-key` header if sent, otherwise its IP address; each may send **60 requests per minute**. The key is not verified, so this limit **can be bypassed** ([TODO 12](#-todo-and-known-weaknesses)).
 - **Skiing is judged at the town, not at the slopes.** Weather is taken at the town's coordinates, so a ski town in a valley without snow scores low even if the slopes above are white. Finding nearby resorts is future work.
 - **Language of the city name.** A name typed in Cyrillic is searched in Russian, anything else in English. Ukrainian-only or Belarusian-only spellings are not recognised.
 - **Open-Meteo's answer is stored in our own columns, not as raw JSON.** If Open-Meteo changes its format, one file (the mapper, covered by tests) and maybe the database schema must change.
@@ -325,12 +376,33 @@ The full list, as question → assumption → what changes otherwise, is in [`do
 - **A Redis cache in front of Postgres**: a lookup by key in Postgres takes about a millisecond, so it would add a second copy of the data and rules for when to drop it, for no visible gain.
 - **Background refresh of popular cities, batching, nearby ski resorts, forecast history, scheduled cleanup**: listed in
   [`design.md`](openspec/changes/build-weather-activity-ranking/design.md) under *Future Improvements*.
-- **Authentication**: out of scope; clients are anonymous and rate limited.
+- **Authentication**: out of scope; clients are anonymous and rate limited. `x-api-key` is only a label today, not a credential; verified keys are a next step ([TODO 12](#-todo-and-known-weaknesses)).
 - **The per-client limit lives in Redis, slightly more than one instance needs.**
   - Memory counters would do for one instance (they are the fallback), and nginx `limit_req` is the usual tool for per-IP limits.
   - Redis stays because it is already there for the lock and the pause, it works across instances, and it can limit per `x-api-key`.
   - Edge limiting by nginx or a CDN is a possible later step.
 - **Prisma 7 and NestJS 12** (ESM-only): worthwhile upgrades, not worth the risk here.
+
+## 📝 TODO and known weaknesses
+
+Everything I know is not perfect, in one place. None of it breaks the assignment; each item says what happens and what the fix would be.
+
+| # | What | What happens today | Possible fix |
+|---|------|--------------------|--------------|
+| 1 | **A stored city is never refreshed** | Once a name is resolved, its place (name, coordinates, time zone) is kept and the geocoder is not asked again; only the weather is refreshed. If the geocoder later corrects a coordinate or time zone, we keep the old value until the row is deleted by hand. A wrong first match for a name stays too (pass a `countryCode` for another place). | When a place was last requested or created more than about 90 days ago, geocode it again and update its fields. Needs new logic and tests. |
+| 2 | **`lastRequestedAt` is written but not read yet** | It is stored (at most hourly) next to `createdAt` as groundwork for a cleanup that does not exist. See the note in `locations.service.ts`. | Build the cleanup (delete places not requested for N days) or fix 1, which would use both fields. |
+| 3 | **A new city asked by many clients at once is geocoded once per request** | The database stays correct (upsert with one retry), but Open-Meteo calls are wasted. | The same Redis lock as for the forecast, keyed by the alias (name + country), not by id, which is not known yet. |
+| 4 | **`searchLocations` is not cached** | Every call goes to the geocoder. | Short Redis cache keyed by query + country. |
+| 5 | **Forecast and wave requests run one after the other** | A first refresh of a coastal city takes about two requests in a row. | `Promise.all`; the cost is a wasted wave call when the forecast fails. |
+| 6 | **`readFresh` expects exactly 7 stored days** | If Open-Meteo ever returned fewer, the data would never count as fresh and every request would call it again. It always returns the 7 we ask for. | Store how many days the last refresh returned and compare with that. |
+| 7 | **`npm audit`: 7 high-severity findings, all through `prisma`** (its `effect` dependency, a ReDoS) | It is Prisma's own tooling, not code that handles requests. | Upgrade to Prisma 7 (a breaking change). |
+| 8 | **CI only runs the tests** | No dependency audit, no Docker image scan, no Dependabot. | Add `npm audit --omit=dev --audit-level=high` to the workflow, then an image scan and Dependabot. |
+| 9 | **The Redis in-memory fallback has no size limit** (and is about 60 lines) | While Redis is down, expired entries stay until their key is read again, so many clients make memory grow. | A periodic sweep plus a maximum number of keys; or drop the fallback and carry on without limits. |
+| 10 | **The refresh lock can be shorter than a very slow refresh** | A refresh can take about 32 s in the worst case; the lock lives 30 s, so a second refresh of the same city could start. | Raise `LOCK_TTL_MS` above the worst case, e.g. to 40000. |
+| 11 | **Redis memory is 64 MB** | Enough for about 620,000 clients in one minute; a flood of random `x-api-key` values would evict real counters. | Raise to 128 MB for margin; against floods, a per-IP limit at a proxy. |
+| 12 | **The request limit can be bypassed** (the most important item here) | A client is its `x-api-key` if sent, **instead of** its IP, and the key is not checked. A new random value on every request is never limited, and many different cities can then burn the Open-Meteo daily allowance (10,000 calls). | Now: always count by IP. Next version: real API keys (issued by us, checked on every request, stored hashed, revocable), each with its own allowance on top of the IP limit; an unknown key is ignored or refused. |
+| 13 | **Behind a proxy all clients look like one** | The IP is the connection's address (`trust proxy` is not set), so behind nginx or a load balancer everybody shares one limit. | Set Express `trust proxy` for the known proxy. |
+| 14 | **An unknown city name is not remembered** | Nothing is stored for a name with no match, so every request for it calls the geocoder again (probably 1 unit each). | Remember "not found" for a short time in Redis (the key with a TTL). |
 
 ## 🔧 Configuration
 
